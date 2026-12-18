@@ -1,5 +1,8 @@
 # Polyphony
 
+[![make-all](https://github.com/alliecatowo/polyphony/actions/workflows/make-all.yml/badge.svg)](https://github.com/alliecatowo/polyphony/actions/workflows/make-all.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
 Polyphony turns project work into isolated, autonomous implementation runs, so teams can manage work
 instead of supervising coding agents.
 
