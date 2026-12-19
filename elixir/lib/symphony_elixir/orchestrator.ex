@@ -16,6 +16,7 @@ defmodule SymphonyElixir.Orchestrator do
   @failure_retry_base_ms 10_000
   # Slightly above the dashboard render interval so "checking now…" can render.
   @poll_transition_render_delay_ms 20
+  @cached_snapshot_wait_ms 1_000
   @empty_codex_totals %{
     input_tokens: 0,
     output_tokens: 0,
@@ -35,6 +36,7 @@ defmodule SymphonyElixir.Orchestrator do
       :poll_check_in_progress,
       :tick_timer_ref,
       :tick_token,
+      :snapshot_table,
       running: %{},
       completed: MapSet.new(),
       claimed: MapSet.new(),
@@ -51,7 +53,7 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   @impl true
-  def init(_opts) do
+  def init(opts) do
     now_ms = System.monotonic_time(:millisecond)
     config = Config.settings!()
 
@@ -63,7 +65,8 @@ defmodule SymphonyElixir.Orchestrator do
       tick_timer_ref: nil,
       tick_token: nil,
       codex_totals: @empty_codex_totals,
-      codex_rate_limits: nil
+      codex_rate_limits: nil,
+      snapshot_table: new_snapshot_table(Keyword.get(opts, :name, __MODULE__))
     }
 
     run_terminal_workspace_cleanup()
@@ -110,9 +113,13 @@ defmodule SymphonyElixir.Orchestrator do
 
   def handle_info(:run_poll_cycle, state) do
     state = refresh_runtime_config(state)
+    # The poll cycle blocks on tracker requests, so publish a snapshot first for
+    # readers whose `:snapshot` call times out in the meantime.
+    cache_snapshot(state)
     state = maybe_dispatch(state)
     state = schedule_tick(state, state.poll_interval_ms)
     state = %{state | poll_check_in_progress: false}
+    cache_snapshot(state)
 
     notify_dashboard()
     {:noreply, state}
@@ -1302,13 +1309,18 @@ defmodule SymphonyElixir.Orchestrator do
   @spec snapshot() :: map() | :timeout | :unavailable
   def snapshot, do: snapshot(__MODULE__, 15_000)
 
+  @doc """
+  Returns the live snapshot, waiting at most `timeout`. When the orchestrator is
+  busy and a snapshot was published earlier, that one is returned with
+  `stale: true` and its age in `stale_age_ms`; otherwise `:timeout`.
+  """
   @spec snapshot(GenServer.server(), timeout()) :: map() | :timeout | :unavailable
   def snapshot(server, timeout) do
     if Process.whereis(server) do
       try do
-        GenServer.call(server, :snapshot, timeout)
+        GenServer.call(server, :snapshot, bounded_timeout(server, timeout))
       catch
-        :exit, {:timeout, _} -> :timeout
+        :exit, {:timeout, _} -> cached_snapshot(server)
         :exit, _ -> :unavailable
       end
     else
@@ -1316,9 +1328,17 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  @impl true
-  def handle_call(:snapshot, _from, state) do
-    state = refresh_runtime_config(state)
+  defp cache_snapshot(%State{} = state) do
+    snapshot = build_snapshot(state)
+
+    if state.snapshot_table do
+      :ets.insert(state.snapshot_table, {:snapshot, snapshot, System.monotonic_time(:millisecond)})
+    end
+
+    snapshot
+  end
+
+  defp build_snapshot(state) do
     now = DateTime.utc_now()
     now_ms = System.monotonic_time(:millisecond)
 
@@ -1331,17 +1351,17 @@ defmodule SymphonyElixir.Orchestrator do
           state: metadata.issue.state,
           worker_host: Map.get(metadata, :worker_host),
           workspace_path: Map.get(metadata, :workspace_path),
-          session_id: metadata.session_id,
-          codex_app_server_pid: metadata.codex_app_server_pid,
-          codex_input_tokens: metadata.codex_input_tokens,
-          codex_output_tokens: metadata.codex_output_tokens,
-          codex_total_tokens: metadata.codex_total_tokens,
+          session_id: Map.get(metadata, :session_id),
+          codex_app_server_pid: Map.get(metadata, :codex_app_server_pid),
+          codex_input_tokens: Map.get(metadata, :codex_input_tokens),
+          codex_output_tokens: Map.get(metadata, :codex_output_tokens),
+          codex_total_tokens: Map.get(metadata, :codex_total_tokens),
           turn_count: Map.get(metadata, :turn_count, 0),
-          started_at: metadata.started_at,
-          last_codex_timestamp: metadata.last_codex_timestamp,
-          last_codex_message: metadata.last_codex_message,
-          last_codex_event: metadata.last_codex_event,
-          runtime_seconds: running_seconds(metadata.started_at, now)
+          started_at: Map.get(metadata, :started_at),
+          last_codex_timestamp: Map.get(metadata, :last_codex_timestamp),
+          last_codex_message: Map.get(metadata, :last_codex_message),
+          last_codex_event: Map.get(metadata, :last_codex_event),
+          runtime_seconds: running_seconds(Map.get(metadata, :started_at), now)
         }
       end)
 
@@ -1359,18 +1379,46 @@ defmodule SymphonyElixir.Orchestrator do
         }
       end)
 
-    {:reply,
-     %{
-       running: running,
-       retrying: retrying,
-       codex_totals: state.codex_totals,
-       rate_limits: Map.get(state, :codex_rate_limits),
-       polling: %{
-         checking?: state.poll_check_in_progress == true,
-         next_poll_in_ms: next_poll_in_ms(state.next_poll_due_at_ms, now_ms),
-         poll_interval_ms: state.poll_interval_ms
-       }
-     }, state}
+    %{
+      running: running,
+      retrying: retrying,
+      codex_totals: state.codex_totals,
+      rate_limits: Map.get(state, :codex_rate_limits),
+      polling: %{
+        checking?: state.poll_check_in_progress == true,
+        next_poll_in_ms: next_poll_in_ms(state.next_poll_due_at_ms, now_ms),
+        poll_interval_ms: state.poll_interval_ms
+      }
+    }
+  end
+
+  defp new_snapshot_table(name) do
+    table = :ets.new(__MODULE__, [:set, :protected, read_concurrency: true])
+    :persistent_term.put({__MODULE__, :snapshot_table, name}, table)
+    table
+  end
+
+  # With nothing cached there is no fallback, so keep the caller's full timeout.
+  defp bounded_timeout(server, timeout) do
+    if cached_snapshot(server) != :timeout and is_integer(timeout),
+      do: min(timeout, @cached_snapshot_wait_ms),
+      else: timeout
+  end
+
+  defp cached_snapshot(server) do
+    with table when table != nil <- :persistent_term.get({__MODULE__, :snapshot_table, server}, nil),
+         true <- :ets.info(table) != :undefined,
+         [{:snapshot, snapshot, cached_at_ms}] <- :ets.lookup(table, :snapshot) do
+      Map.merge(snapshot, %{stale: true, stale_age_ms: System.monotonic_time(:millisecond) - cached_at_ms})
+    else
+      _ -> :timeout
+    end
+  end
+
+  @impl true
+  def handle_call(:snapshot, _from, state) do
+    state = refresh_runtime_config(state)
+    {:reply, cache_snapshot(state), state}
   end
 
   def handle_call(:request_refresh, _from, state) do
@@ -1681,10 +1729,14 @@ defmodule SymphonyElixir.Orchestrator do
   defp turn_completed_usage_from_payload(_payload), do: nil
 
   defp rate_limits_from_payload(payload) when is_map(payload) do
-    direct = Map.get(payload, "rate_limits") || Map.get(payload, :rate_limits)
+    direct =
+      Map.get(payload, "rate_limits") || Map.get(payload, :rate_limits) ||
+        Map.get(payload, "rateLimits") || Map.get(payload, :rateLimits)
 
     cond do
-      rate_limits_map?(direct) ->
+      # Codex's `account/rateLimits/updated` may send a null `limitId`, so the
+      # explicit key is enough when it carries at least one bucket.
+      rate_limit_buckets?(direct) ->
         direct
 
       rate_limits_map?(payload) ->
@@ -1731,21 +1783,22 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp rate_limits_map?(payload) when is_map(payload) do
     limit_id =
-      Map.get(payload, "limit_id") ||
-        Map.get(payload, :limit_id) ||
-        Map.get(payload, "limit_name") ||
-        Map.get(payload, :limit_name)
-
-    has_buckets =
-      Enum.any?(
-        ["primary", :primary, "secondary", :secondary, "credits", :credits],
-        &Map.has_key?(payload, &1)
+      Enum.find_value(
+        ["limit_id", :limit_id, "limit_name", :limit_name, "limitId", :limitId, "limitName", :limitName],
+        &Map.get(payload, &1)
       )
 
-    !is_nil(limit_id) and has_buckets
+    !is_nil(limit_id) and rate_limit_buckets?(payload)
   end
 
-  defp rate_limits_map?(_payload), do: false
+  defp rate_limit_buckets?(payload) when is_map(payload) do
+    Enum.any?(
+      ["primary", :primary, "secondary", :secondary, "credits", :credits],
+      &is_map(Map.get(payload, &1))
+    )
+  end
+
+  defp rate_limit_buckets?(_payload), do: false
 
   defp explicit_map_at_paths(payload, paths) when is_map(payload) and is_list(paths) do
     Enum.find_value(paths, fn path ->

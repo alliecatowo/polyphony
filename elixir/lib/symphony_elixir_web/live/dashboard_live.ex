@@ -68,6 +68,12 @@ defmodule SymphonyElixirWeb.DashboardLive do
         </div>
       </header>
 
+      <%= if @payload[:stale] do %>
+        <p class="hero-copy">
+          Orchestrator busy: showing state from <%= div(@payload.stale_age_ms, 1_000) %>s ago.
+        </p>
+      <% end %>
+
       <%= if @payload[:error] do %>
         <section class="error-card">
           <h2 class="error-title">

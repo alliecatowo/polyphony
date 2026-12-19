@@ -20,7 +20,10 @@ defmodule SymphonyElixirWeb.Presenter do
           running: Enum.map(snapshot.running, &running_entry_payload/1),
           retrying: Enum.map(snapshot.retrying, &retry_entry_payload/1),
           codex_totals: snapshot.codex_totals,
-          rate_limits: snapshot.rate_limits
+          rate_limits: snapshot.rate_limits,
+          polling: Map.get(snapshot, :polling),
+          stale: Map.get(snapshot, :stale, false),
+          stale_age_ms: Map.get(snapshot, :stale_age_ms)
         }
 
       :timeout ->
@@ -41,7 +44,14 @@ defmodule SymphonyElixirWeb.Presenter do
         if is_nil(running) and is_nil(retry) do
           {:error, :issue_not_found}
         else
-          {:ok, issue_payload_body(issue_identifier, running, retry)}
+          {:ok,
+           issue_identifier
+           |> issue_payload_body(running, retry)
+           |> Map.merge(%{
+             rate_limits: Map.get(snapshot, :rate_limits),
+             stale: Map.get(snapshot, :stale, false),
+             stale_age_ms: Map.get(snapshot, :stale_age_ms)
+           })}
         end
 
       _ ->

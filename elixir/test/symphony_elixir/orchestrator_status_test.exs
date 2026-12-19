@@ -468,6 +468,83 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert snapshot.rate_limits == rate_limits
   end
 
+  test "orchestrator extracts camelCase rate limits from account/rateLimits/updated" do
+    orchestrator_name = Module.concat(__MODULE__, :CamelRateLimitsOrchestrator)
+    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+    on_exit(fn ->
+      if Process.alive?(pid), do: Process.exit(pid, :normal)
+    end)
+
+    issue_id = "issue-camel-rate-limits"
+
+    :sys.replace_state(pid, fn state ->
+      entry = %{
+        pid: self(),
+        ref: make_ref(),
+        identifier: "MT-RL",
+        issue: %Issue{id: issue_id, identifier: "MT-RL", title: "Rate limits", state: "In Progress"},
+        session_id: nil,
+        turn_count: 0,
+        last_codex_message: nil,
+        last_codex_timestamp: nil,
+        last_codex_event: nil,
+        codex_app_server_pid: nil,
+        codex_input_tokens: 0,
+        codex_output_tokens: 0,
+        codex_total_tokens: 0,
+        codex_last_reported_input_tokens: 0,
+        codex_last_reported_output_tokens: 0,
+        codex_last_reported_total_tokens: 0,
+        started_at: DateTime.utc_now()
+      }
+
+      %{state | running: %{issue_id => entry}}
+    end)
+
+    rate_limits = %{
+      "limitId" => nil,
+      "primary" => %{"usedPercent" => 12, "windowDurationMins" => 300, "resetsAt" => 1_900_000_000},
+      "secondary" => nil,
+      "credits" => %{"hasCredits" => true, "unlimited" => false, "balance" => "5"}
+    }
+
+    send(
+      pid,
+      {:codex_worker_update, issue_id,
+       %{
+         event: :notification,
+         payload: %{"method" => "account/rateLimits/updated", "params" => %{"rateLimits" => rate_limits}},
+         timestamp: DateTime.utc_now()
+       }}
+    )
+
+    assert GenServer.call(pid, :snapshot).rate_limits == rate_limits
+  end
+
+  test "snapshot returns the last published state, marked stale, while the orchestrator is busy" do
+    orchestrator_name = Module.concat(__MODULE__, :BusySnapshotOrchestrator)
+    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+    on_exit(fn ->
+      if Process.alive?(pid), do: Process.exit(pid, :normal)
+    end)
+
+    fresh = Orchestrator.snapshot(orchestrator_name, 5_000)
+    refute Map.has_key?(fresh, :stale)
+
+    :ok = :sys.suspend(pid)
+
+    for _ <- 1..500, do: send(pid, {:codex_worker_update, "unknown", %{}})
+
+    stale = Orchestrator.snapshot(orchestrator_name, 15_000)
+    assert stale.stale
+    assert stale.stale_age_ms >= 0
+    assert stale.running == fresh.running
+
+    :ok = :sys.resume(pid)
+  end
+
   test "orchestrator token accounting prefers total_token_usage over last_token_usage in token_count payloads" do
     issue_id = "issue-token-precedence"
 

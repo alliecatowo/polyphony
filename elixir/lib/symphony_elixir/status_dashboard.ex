@@ -989,6 +989,7 @@ defmodule SymphonyElixir.StatusDashboard do
   defp format_rate_limit_bucket(bucket) when is_map(bucket) do
     remaining = map_value(bucket, ["remaining", :remaining])
     limit = map_value(bucket, ["limit", :limit])
+    used_percent = map_value(bucket, ["used_percent", :used_percent, "usedPercent", :usedPercent])
 
     reset_value =
       map_value(bucket, [
@@ -1017,6 +1018,9 @@ defmodule SymphonyElixir.StatusDashboard do
         integer_like?(limit) ->
           "limit #{format_count(limit)}"
 
+        is_number(used_percent) ->
+          "#{used_percent}% used"
+
         map_size(bucket) == 0 ->
           "n/a"
 
@@ -1037,7 +1041,7 @@ defmodule SymphonyElixir.StatusDashboard do
 
   defp format_rate_limit_credits(credits) when is_map(credits) do
     unlimited = map_value(credits, ["unlimited", :unlimited]) == true
-    has_credits = map_value(credits, ["has_credits", :has_credits]) == true
+    has_credits = map_value(credits, ["has_credits", :has_credits, "hasCredits", :hasCredits]) == true
     balance = map_value(credits, ["balance", :balance])
 
     cond do
@@ -1046,6 +1050,9 @@ defmodule SymphonyElixir.StatusDashboard do
 
       has_credits and is_number(balance) ->
         "credits #{format_number(balance)}"
+
+      has_credits and is_binary(balance) ->
+        "credits #{balance}"
 
       has_credits ->
         "credits available"
@@ -1056,6 +1063,10 @@ defmodule SymphonyElixir.StatusDashboard do
   end
 
   defp format_rate_limit_credits(other), do: "credits #{to_string(other)}"
+
+  # Codex reports `resetsAt` as a Unix timestamp; older payloads send a delay.
+  defp format_reset_value(value) when is_integer(value) and value > 1_000_000_000,
+    do: "#{format_count(max(0, value - System.os_time(:second)))}s"
 
   defp format_reset_value(value) when is_integer(value), do: "#{format_count(value)}s"
   defp format_reset_value(value) when is_binary(value), do: value
