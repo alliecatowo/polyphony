@@ -397,7 +397,10 @@ defmodule SymphonyElixir.ExtensionsTest do
                "total_tokens" => 12,
                "seconds_running" => 42.5
              },
-             "rate_limits" => %{"primary" => %{"remaining" => 11}}
+             "rate_limits" => %{"primary" => %{"remaining" => 11}},
+             "polling" => nil,
+             "stale" => false,
+             "stale_age_ms" => nil
            }
 
     conn = get(build_conn(), "/api/v1/MT-HTTP")
@@ -428,7 +431,10 @@ defmodule SymphonyElixir.ExtensionsTest do
              "logs" => %{"codex_session_logs" => []},
              "recent_events" => [],
              "last_error" => nil,
-             "tracked" => %{}
+             "tracked" => %{},
+             "rate_limits" => %{"primary" => %{"remaining" => 11}},
+             "stale" => false,
+             "stale_age_ms" => nil
            }
 
     conn = get(build_conn(), "/api/v1/MT-RETRY")
